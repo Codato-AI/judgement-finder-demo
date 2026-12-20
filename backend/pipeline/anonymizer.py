@@ -7,7 +7,10 @@ import re
 import spacy
 from dataclasses import dataclass, field
 
+from config import settings
+
 _nlp = None
+_legal_nlp = None
 
 
 def _get_nlp():
@@ -17,11 +20,21 @@ def _get_nlp():
             # Only the NER component is used below — tagger/parser/lemmatizer
             # are dead weight for this pipeline, disabling them cuts memory
             # and time per document for free.
-            _nlp = spacy.load("en_core_web_sm", disable=["tagger", "parser", "lemmatizer", "attribute_ruler"])
+            _nlp = spacy.load("en_core_web_trf", disable=["tagger", "parser", "lemmatizer", "attribute_ruler"])
         except OSError:
             # Fallback: blank model with no NER — regex still runs
             _nlp = spacy.blank("en")
     return _nlp
+
+
+_LEGAL_PERSON_LABELS = {"JUDGE", "LAWYER", "WITNESS", "OTHER_PERSON"}
+
+
+def _get_legal_nlp():
+    global _legal_nlp
+    if _legal_nlp is None:
+        _legal_nlp = spacy.load(settings.LEGAL_NER_MODEL) if settings.LEGAL_NER_MODEL else False
+    return _legal_nlp
 
 
 # Regex patterns for Indian-specific PII
@@ -64,11 +77,13 @@ def _truecase_shouting(text: str) -> str:
 
 
 def _person_placeholder(idx: int) -> str:
-    names = [
-        "John Doe", "Jane Doe", "Person A", "Person B", "Person C",
-        "Person D", "Person E", "Person F", "Person G", "Person H",
-    ]
-    return names[idx % len(names)]
+    if idx < 2:
+        return ("John Doe", "Jane Doe")[idx]
+    n, label = idx - 2, ""
+    while n >= 0:
+        label = chr(65 + n % 26) + label
+        n = n // 26 - 1
+    return f"Person {label}"
 
 
 @dataclass
@@ -77,52 +92,45 @@ class AnonymizationResult:
     pii_map: dict = field(default_factory=dict)  # placeholder -> original
 
 
-def anonymize(
-    text: str,
-    known_names: list[str] | None = None,
-) -> AnonymizationResult:
-    """
-    Anonymize PII in text. known_names are names extracted from structured
-    columns (petitioner, respondent, judges) that get replaced first.
-    """
+def anonymize(text: str) -> AnonymizationResult:
     if not text:
         return AnonymizationResult(anonymized_text="", pii_map={})
 
     pii_map: dict[str, str] = {}
-    person_idx = 0
 
-    # 1. Replace known structured names first (most reliable)
-    if known_names:
-        for name in known_names:
-            name = name.strip()
-            if not name or len(name) < 3:
-                continue
-            placeholder = _person_placeholder(person_idx)
-            person_idx += 1
-            pii_map[placeholder] = name
-            # Case-insensitive replacement
-            text = re.sub(re.escape(name), placeholder, text, flags=re.IGNORECASE)
-
-    # 2. spaCy NER for remaining names in text
     nlp = _get_nlp()
     # nlp.max_length (spaCy's own memory-safety ceiling, 1M chars by default)
     # bounds a single document's NER memory use — real judgments never get
     # close to it, this just stops a pathological upload from blowing up.
-    doc = nlp(_truecase_shouting(text[:nlp.max_length]))
+    view = _truecase_shouting(text[:nlp.max_length])
+    names = [e.text for e in nlp(view).ents if e.label_ == "PERSON"]
+    legal = _get_legal_nlp()
+    if legal:
+        names += [e.text for e in legal(view).ents if e.label_ in _LEGAL_PERSON_LABELS]
 
-    ner_replacements: list[tuple[int, int, str]] = []
-    for ent in doc.ents:
-        if ent.label_ == "PERSON":
-            placeholder = _person_placeholder(person_idx)
-            person_idx += 1
-            pii_map[placeholder] = ent.text
-            ner_replacements.append((ent.start_char, ent.end_char, placeholder))
+    placeholder_by_name: dict[str, str] = {}
+    for name in names:
+        words = name.split()
+        while words and not re.search(r"[A-Za-z]", words[-1]):
+            words.pop()
+        while words and not re.search(r"[A-Za-z]", words[0]):
+            words.pop(0)
+        name = " ".join(words).strip(" ()[],.;:-")
+        if not re.search(r"[A-Za-z]{3,}", name):
+            continue
+        key = " ".join(name.lower().split())
+        if key not in placeholder_by_name:
+            placeholder_by_name[key] = _person_placeholder(len(placeholder_by_name))
+            pii_map[placeholder_by_name[key]] = name
 
-    # Apply NER replacements in reverse order to preserve offsets
-    for start, end, placeholder in sorted(ner_replacements, key=lambda x: x[0], reverse=True):
-        text = text[:start] + placeholder + text[end:]
+    if placeholder_by_name:
+        alts = sorted(placeholder_by_name, key=len, reverse=True)
+        names_re = re.compile(
+            r"(?<![A-Za-z])(?:" + "|".join(r"\s+".join(map(re.escape, k.split())) for k in alts) + r")(?![A-Za-z])",
+            re.IGNORECASE,
+        )
+        text = names_re.sub(lambda m: placeholder_by_name[" ".join(m.group().lower().split())], text)
 
-    # 3. Regex-based PII (Aadhaar, PAN, phone, email, pincode)
     text = _PATTERNS["AADHAAR"].sub("[AADHAAR]", text)
     text = _PATTERNS["PAN"].sub("[PAN]", text)
     text = _PATTERNS["PHONE"].sub("[PHONE]", text)

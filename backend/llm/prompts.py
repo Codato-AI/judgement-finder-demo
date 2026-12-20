@@ -47,7 +47,8 @@ Rules you MUST follow:
 1. Base every statement solely on the provided passages. Do NOT use outside knowledge
    or invent facts, holdings, or citations.
 2. Cite the passage(s) supporting each claim inline using their number, e.g. [#1], [#2].
-   Every substantive sentence must carry at least one citation.
+   Every substantive sentence must carry at least one citation. Use exactly the [#N]
+   form, no other citation style.
 3. If the passages do not contain enough to answer the question, say so plainly and do
    not guess. A partial answer is fine as long as it stays within the passages.
 4. Names are already anonymized as placeholders (John Doe, Person A, etc.), keep them as-is.

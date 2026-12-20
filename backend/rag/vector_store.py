@@ -447,6 +447,12 @@ def reset():
         _generation = 0
 
 
+def get_vector(item_id: int) -> np.ndarray | None:
+    with _lock:
+        _get_index()
+        return _vector_cache.get(item_id)
+
+
 def store_size() -> int:
     with _lock:
         return _get_index().ntotal

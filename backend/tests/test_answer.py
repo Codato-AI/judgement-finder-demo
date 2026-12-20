@@ -73,3 +73,10 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print(f"ok {name}")
+
+
+def test_tool_style_citations_are_normalized():
+    from rag.answer import normalize_citations
+    assert normalize_citations("Held so 【#2†L8-L10】 and 【3†source】.") == "Held so [#2] and [#3]."
+    assert normalize_citations("Already fine [#1].") == "Already fine [#1]."
+    assert normalize_citations("Held [​#1].") == "Held [#1]."

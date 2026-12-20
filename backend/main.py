@@ -20,9 +20,9 @@ from config import settings
 from db.database import engine, get_db, Base, SessionLocal
 from db.models import CaseLaw, ModelTestResult, IngestionLog
 from pipeline.ingestion import load_dataset, row_to_dict
-from pipeline.anonymizer import anonymize
+from pipeline.anonymizer import AnonymizationResult, anonymize
 from pipeline.document_creator import create_document
-from pipeline.pdf_extractor import extract_pdf, extract_metadata_via_llm, strip_thinking
+from pipeline.pdf_extractor import extract_pdf, extract_metadata_via_llm, strip_thinking, LLMRateLimited
 from llm.groq_client import chat
 from llm.model_tester import run_model_test, MODELS
 from llm.prompts import SYSTEM_PROMPT, USER_PROMPT_TEMPLATE
@@ -94,7 +94,9 @@ def _safe_upload_path(filename: str, expected_ext: str) -> Path:
     return data_dir / f"{uuid.uuid4().hex}{expected_ext}"
 
 
-def _process_row(row_dict: dict, db: Session, persist_vectors: bool = True) -> tuple[CaseLaw | None, str]:
+def _process_row(
+    row_dict: dict, db: Session, persist_vectors: bool = True, anon: AnonymizationResult | None = None
+) -> tuple[CaseLaw | None, str]:
     """Process one row atomically. Returns (case, error_message).
 
     persist_vectors=False skips the FAISS disk write for this row — pass this
@@ -108,12 +110,7 @@ def _process_row(row_dict: dict, db: Session, persist_vectors: bool = True) -> t
     chunk_ids: list[int] = []
     sp = db.begin_nested()
     try:
-        known_names = [
-            n for n in [row_dict.get("petitioner"), row_dict.get("respondent"), row_dict.get("judges")]
-            if n and len(n) > 2
-        ]
-
-        anon = anonymize(text, known_names=known_names)
+        anon = anon or anonymize(text)
 
         # Placeholder names for the anonymized document (real names are never surfaced)
         anon_petitioner = "John Doe"
@@ -187,8 +184,7 @@ def _generate_summary(anonymized_text: str, model_id: str = "openai/gpt-oss-120b
     if resp["error"] or not resp["text"]:
         resp = chat("openai/gpt-oss-20b", SYSTEM_PROMPT, user_msg, max_tokens=1500)
         if resp["error"] or not resp["text"]:
-            # Qwen needs extra tokens to fit its <think> reasoning block
-            resp = chat("qwen/qwen3.8-27b", SYSTEM_PROMPT, user_msg, max_tokens=3500)
+            resp = chat("qwen/qwen3.8-27b", SYSTEM_PROMPT, user_msg, max_tokens=1000, reasoning_effort="none")
     return strip_thinking(resp["text"] or "") or "[Summary generation failed]"
 
 
@@ -266,14 +262,20 @@ async def ingest_pdf(
         db.commit()
         raise HTTPException(400, "Could not extract sufficient text from PDF")
 
-    metadata = extract_metadata_via_llm(raw_text)
+    anon = await asyncio.to_thread(anonymize, raw_text)
+    try:
+        metadata = extract_metadata_via_llm(anon.anonymized_text)
+    except LLMRateLimited:
+        _log_ingestion(db, file.filename, "failed", "LLM rate limit reached")
+        db.commit()
+        raise HTTPException(503, "LLM rate limit reached (Groq quota). Retry this file later.")
     if not metadata:
         _log_ingestion(db, file.filename, "failed", "Metadata extraction failed")
         db.commit()
         raise HTTPException(422, "Could not extract case metadata from PDF")
 
     row_dict = {"text": raw_text, **metadata}
-    case, error_msg = _process_row(row_dict, db)
+    case, error_msg = _process_row(row_dict, db, anon=anon)
     if not case:
         _log_ingestion(db, file.filename, "failed", error_msg or "Processing failed")
         db.commit()
@@ -439,7 +441,10 @@ async def finder_answer(req: AnswerRequest, db: Session = Depends(get_db)):
     prepared = build_prompt(req.query, chunks, db)
     # Only the blocking LLM call goes off the event loop; DB work stays on this thread.
     answer = await asyncio.to_thread(run_llm, prepared["user"])
-    return {"answer": answer or None, "sources": prepared["sources"], "query": req.query}
+    if not answer:
+        return {"answer": None, "sources": [], "query": req.query,
+                "message": "Answer generation failed (LLM unavailable or rate limited). The cases below are unaffected."}
+    return {"answer": answer, "sources": prepared["sources"], "query": req.query}
 
 
 # ─── Model Tester ─────────────────────────────────────────────────────────────

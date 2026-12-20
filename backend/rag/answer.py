@@ -5,6 +5,8 @@ the schema has no paragraph provenance, so we anchor to the verbatim chunk text 
 Source #N here lines up with result card #N on the frontend because both consume the same
 fused rank order from retrieve_chunks.
 """
+import re
+
 from sqlalchemy.orm import Session
 
 from db.models import CaseLaw
@@ -72,6 +74,15 @@ def run_llm(user: str, model_id: str = PRIMARY_MODEL) -> str:
     if resp["error"] or not resp["text"]:
         resp = chat("openai/gpt-oss-20b", ANSWER_SYSTEM_PROMPT, user, max_tokens=1200)
         if resp["error"] or not resp["text"]:
-            # Qwen needs extra tokens to fit its <think> reasoning block
-            resp = chat("qwen/qwen3.8-27b", ANSWER_SYSTEM_PROMPT, user, max_tokens=3000)
-    return strip_thinking(resp["text"] or "").strip()
+            resp = chat("qwen/qwen3.8-27b", ANSWER_SYSTEM_PROMPT, user, max_tokens=1000, reasoning_effort="none")
+    return normalize_citations(strip_thinking(resp["text"] or "")).strip()
+
+
+_TOOL_CITE_RE = re.compile(r"【#?(\d+)[^】]*】")
+
+
+_ZERO_WIDTH_RE = re.compile("[\u200b-\u200d\u2060\ufeff]")
+
+
+def normalize_citations(text: str) -> str:
+    return _TOOL_CITE_RE.sub(r"[#\1]", _ZERO_WIDTH_RE.sub("", text))

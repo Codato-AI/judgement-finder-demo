@@ -22,7 +22,7 @@ comparison of different LLMs on summarization quality.
 setup.bat
 ```
 
-This installs backend Python deps, downloads the spaCy `en_core_web_sm` model, creates the
+This installs backend Python deps, downloads the spaCy `en_core_web_trf` model, creates the
 `storage/` and `data/` directories, and runs `npm install` in `frontend/`.
 
 ### Option B — manual
@@ -31,7 +31,7 @@ This installs backend Python deps, downloads the spaCy `en_core_web_sm` model, c
 # Backend
 cd backend
 pip install -r requirements.txt
-python -m spacy download en_core_web_sm
+python -m spacy download en_core_web_trf
 cd ..
 
 # Frontend

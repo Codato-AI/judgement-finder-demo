@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Search, Scale, FileText, Loader2, AlertCircle } from 'lucide-react'
+import ReactMarkdown from 'react-markdown'
 import { api } from '../api/client'
 
 function SimilarityBar({ score }) {
@@ -34,6 +35,7 @@ export default function JudgementFinder() {
   const [answer, setAnswer] = useState(null)
   const [answerSources, setAnswerSources] = useState([])
   const [answerLoading, setAnswerLoading] = useState(false)
+  const [answerError, setAnswerError] = useState(null)
 
   const search = async () => {
     if (!query.trim()) return
@@ -43,6 +45,7 @@ export default function JudgementFinder() {
     setAnswer(null)
     setAnswerSources([])
     setAnswerLoading(false)
+    setAnswerError(null)
     const filters = {
       year_from: yearFrom ? Number(yearFrom) : null,
       year_to: yearTo ? Number(yearTo) : null,
@@ -52,11 +55,14 @@ export default function JudgementFinder() {
       const data = await api.finderSearch(query, 5, filters)
       setResults(data)
       if (data.results.length > 0) {
-        // Second phase: the answer is best-effort, cards already show, so failures are silent.
         setAnswerLoading(true)
         api.finderAnswer(query, 5, filters)
-          .then((a) => { setAnswer(a.answer); setAnswerSources(a.sources || []) })
-          .catch(() => {})
+          .then((a) => {
+            setAnswer(a.answer)
+            setAnswerSources(a.sources || [])
+            if (!a.answer && a.message) setAnswerError(a.message)
+          })
+          .catch(() => setAnswerError('Answer generation failed. The cases below are unaffected.'))
           .finally(() => setAnswerLoading(false))
       }
     } catch (e) {
@@ -161,7 +167,7 @@ export default function JudgementFinder() {
               : results.message || 'No results found'}
           </p>
 
-          {results.results.length > 0 && (answerLoading || answer) && (
+          {results.results.length > 0 && (answerLoading || answer || answerError) && (
             <div className="card mb-4 border-l-2 border-saffron-500">
               <div className="flex items-center gap-2 mb-2">
                 <Scale size={15} className="text-saffron-400" />
@@ -172,9 +178,10 @@ export default function JudgementFinder() {
                   <Loader2 size={14} className="animate-spin" /> Generating grounded answer…
                 </p>
               )}
+              {answerError && <p className="text-slate-400 text-sm">{answerError}</p>}
               {answer && (
                 <>
-                  <p className="text-slate-200 text-sm leading-relaxed whitespace-pre-wrap">{answer}</p>
+                  <div className="text-slate-200 text-sm leading-relaxed [&_p]:mb-3 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:mb-1"><ReactMarkdown>{answer}</ReactMarkdown></div>
                   {answerSources.length > 0 && (
                     <div className="mt-3 space-y-2">
                       <p className="text-xs text-slate-500 uppercase tracking-wide">Sources</p>

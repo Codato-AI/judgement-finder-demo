@@ -10,7 +10,7 @@ pip install -r requirements.txt
 
 echo.
 echo [2/4] Downloading spaCy English model...
-python -m spacy download en_core_web_sm
+python -m spacy download en_core_web_trf
 
 echo.
 echo [3/4] Creating required directories...
