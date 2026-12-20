@@ -23,9 +23,6 @@ logger = logging.getLogger(__name__)
 _META_KEYS = {
     "case_no": ["case_no", "case_number", "caseno"],
     "date": ["date", "date_of_judgment", "judgment_date", "decision_date"],
-    "petitioner": ["petitioner", "appellant", "plaintiff"],
-    "respondent": ["respondent", "defendant"],
-    "judges": ["judges", "judge", "bench", "coram"],
     "subject": ["subject", "category", "topic", "headnote", "head_note"],
     "acts": ["acts", "act", "acts_cited", "statutes"],
     "verdict": ["verdict", "decision", "outcome", "holding"],
@@ -44,6 +41,9 @@ _TABULAR_MIN_LINES = 3              # consecutive aligned lines to call it a tab
 # re-extraction can't fix this, the glyphs were never there to read. Mark it instead of
 # silently dropping it, so a lawyer sees that something was omitted, not a typo.
 _GARBLED_RUN_RE = re.compile(r"([\x00-\x08\x0b\x0e-\x1f\x7f-\x9f])\1{3,}")
+
+_WORD_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z'.,;:()\-]*$")
+_MIN_WORD_RATIO = 0.6
 
 
 def clean_extracted_text(text: str) -> str:
@@ -87,6 +87,14 @@ def _is_scanned(doc: "pymupdf.Document", pages: list[str]) -> bool:
         if _page_image_area_ratio(doc[i]) >= _SCANNED_IMAGE_AREA_RATIO:
             scanned_pages += 1
     return scanned_pages / len(pages) >= _SCANNED_PAGE_FRACTION
+
+
+def _has_garbled_text_layer(pages: list[str]) -> bool:
+    tokens = "\n".join(pages).split()
+    if not tokens:
+        return False
+    words = sum(1 for t in tokens if _WORD_TOKEN_RE.match(t))
+    return words / len(tokens) < _MIN_WORD_RATIO
 
 
 def _table_is_ragged(rows: list[list]) -> bool:
@@ -187,6 +195,8 @@ def extract_pdf(file_path: str | Path) -> ExtractionResult:
         pages = [page.get_text() for page in doc]
         if _is_scanned(doc, pages):
             result = _via_llamaparse(file_path, pages, "scanned (no usable text layer)")
+        elif _has_garbled_text_layer(pages):
+            result = _via_llamaparse(file_path, pages, "garbled text layer (font has no Unicode mapping)")
         else:
             reason = _complex_table_reason(doc, pages)
             if reason:
@@ -242,18 +252,18 @@ def _normalize_metadata(data: dict) -> dict:
     return normalized
 
 
-def extract_metadata_via_llm(raw_text: str) -> dict:
-    """Extract structured case metadata from judgment text using an LLM. {} on failure."""
-    truncated = raw_text[:6000]  # keep within context window / avoid 413
+class LLMRateLimited(Exception):
+    pass
+
+
+def extract_metadata_via_llm(anonymized_text: str) -> dict:
+    truncated = anonymized_text[:6000]
     prompt = f"""You are a legal metadata extraction AI. Extract the following fields from the \
 provided judgment text and return them as a valid JSON object. Do not return any other text, only the JSON.
 
 Keys required:
 - "case_no": (string or null) The official case number.
 - "date": (string or null) The date of the judgment (e.g. '19 May, 1950').
-- "petitioner": (string or null) The name of the petitioner / appellant.
-- "respondent": (string or null) The name of the respondent / defendant.
-- "judges": (string or null) The name(s) of the judges.
 - "subject": (string or null) A brief 1-5 word category or subject of the case.
 - "acts": (string or null) Any specific acts or statutes mentioned.
 - "verdict": (string or null) A short summary of the outcome / verdict.
@@ -265,8 +275,10 @@ Judgment Text:
                 max_tokens=1024, temperature=0.1)
     if resp["error"] or not resp["text"]:
         resp = chat("qwen/qwen3.8-27b", "You are a helpful JSON extraction assistant.", prompt,
-                    max_tokens=1536, temperature=0.1)
+                    max_tokens=1000, temperature=0.1, reasoning_effort="none")
         if resp["error"] or not resp["text"]:
+            if resp["rate_limited"]:
+                raise LLMRateLimited(resp["error"])
             return {}
 
     try:
@@ -281,9 +293,8 @@ if __name__ == "__main__":
     # Self-check: parsing/normalization without hitting the LLM or network.
     assert strip_thinking("<think>reasoning</think>final") == "final"
     assert _unfence_json('```json\n{"a": 1}\n```') == '{"a": 1}'
-    assert _normalize_metadata({"appellant": "A", "bench": ["J1", "J2"]}) == {
-        "case_no": None, "date": None, "petitioner": "A", "respondent": None,
-        "judges": "J1, J2", "subject": None, "acts": None, "verdict": None,
+    assert _normalize_metadata({"decision_date": "1 May 2020", "statutes": ["A1", "A2"]}) == {
+        "case_no": None, "date": "1 May 2020", "subject": None, "acts": "A1, A2", "verdict": None,
     }
 
     # Table-complexity detection
@@ -313,6 +324,13 @@ if __name__ == "__main__":
     page = text_doc.new_page()
     page.insert_text((50, 50), "This is a perfectly ordinary born-digital judgment page " * 10)
     assert _is_scanned(text_doc, [p.get_text() for p in text_doc]) is False
+
+    assert _has_garbled_text_layer(["!!\n\"#$%#&'$()*!*\n+,,\n***\n-.\n/.*\n0*1 .2 SMRITI"]) is True
+    assert _has_garbled_text_layer([
+        "Prayer in the instant application is for withdrawal of the main petition. "
+        "Notice in the application. Application is disposed of. CWP-13898-2019"
+    ]) is False
+    assert _has_garbled_text_layer([""]) is False
 
     # Garbled-text cleanup: mark broken-font control-char runs, don't touch real content
     assert clean_extracted_text(
